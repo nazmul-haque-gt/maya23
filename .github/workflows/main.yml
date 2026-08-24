@@ -1,0 +1,633 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Install Capacitor CLI (local)
+        run: npm install @capacitor/core @capacitor/android @capacitor/cli
+
+      - name: Add Android platform (first run only)
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Add microphone + wake-lock permissions to AndroidManifest.xml
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "RECORD_AUDIO" "$MANIFEST"; then
+            sed -i '/<manifest /a \
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />\
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\
+              <uses-permission android:name="android.permission.WAKE_LOCK" />\
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />\
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />' "$MANIFEST"
+          fi
+
+          # Register the foreground service inside <application> and wire it to MainActivity
+          if ! grep -q "VoiceForegroundService" "$MANIFEST"; then
+            sed -i '/<\/application>/i \
+              <service android:name=".VoiceForegroundService" android:foregroundServiceType="microphone" android:exported="false" />' "$MANIFEST"
+          fi
+          cat "$MANIFEST"
+
+      - name: Create VoiceForegroundService.java (keeps mic + audio alive with screen off)
+        run: |
+          PKG_DIR=$(dirname "$(find android/app/src/main/java -name "MainActivity.java")")
+          PKG_NAME=$(grep -m1 "^package" "$PKG_DIR"/MainActivity.java | sed 's/package //; s/;//')
+          cat > "$PKG_DIR/VoiceForegroundService.java" << EOF
+          package ${PKG_NAME};
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+
+          public class VoiceForegroundService extends Service {
+              private static final String CHANNEL_ID = "maya_voice_channel";
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  wakeLock = pm.newWakeLock(
+                          PowerManager.PARTIAL_WAKE_LOCK, "Maya::VoiceWakeLock");
+                  wakeLock.acquire();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  createNotificationChannel();
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                          .setContentTitle("Maya is listening")
+                          .setContentText("Live voice session active in background")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setOngoing(true)
+                          .build();
+                  startForeground(1, notification);
+                  return START_STICKY;
+              }
+
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                              CHANNEL_ID, "Maya Voice", NotificationManager.IMPORTANCE_LOW);
+                      NotificationManager manager = getSystemService(NotificationManager.class);
+                      manager.createNotificationChannel(channel);
+                  }
+              }
+
+              @Override
+              public void onDestroy() {
+                  super.onDestroy();
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      wakeLock.release();
+                  }
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+          echo "Created $PKG_DIR/VoiceForegroundService.java"
+
+      - name: Create AudioRoutingPlugin.java (native mic/output routing control)
+        run: |
+          PKG_DIR=$(dirname "$(find android/app/src/main/java -name "MainActivity.java")")
+          PKG_NAME=$(grep -m1 "^package" "$PKG_DIR"/MainActivity.java | sed 's/package //; s/;//')
+          cat > "$PKG_DIR/AudioRoutingPlugin.java" << EOF
+          package ${PKG_NAME};
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.AudioDeviceCallback;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.util.concurrent.atomic.AtomicBoolean;
+
+          /**
+           * Lets the web layer choose which device the mic input (and, when
+           * forced, the call-style audio output) uses: the phone's own mic,
+           * a connected Bluetooth device, or neither (natural OS routing).
+           *
+           * Two mechanisms are used depending on OS version:
+           *
+           * 1. Android 12+ (API 31+): AudioManager.setCommunicationDevice() lets
+           *    us explicitly PIN a specific device (built-in mic or Bluetooth)
+           *    as the communication input/output device. This is the important
+           *    one -- Chrome/WebView's own getUserMedia implementation runs its
+           *    own automatic Bluetooth routing logic for voice/communication-
+           *    mode audio and can reassert a different device on its own.
+           *    Pinning the communication device at the OS level, plus a
+           *    watchdog that re-applies the pin if it drifts, is what actually
+           *    overrides that behavior.
+           *
+           * 2. Below API 31: no such pinning API exists. We fall back to the
+           *    legacy startBluetoothSco()/stopBluetoothSco() dance. This is
+           *    best-effort only -- on some OEM builds Chromium's own audio
+           *    stack may still reassert a different route shortly after
+           *    capture starts, and there is no public workaround for that on
+           *    older Android versions.
+           *
+           * Either way, setAudioRoute() does not resolve until the switch is
+           * confirmed (or a short timeout elapses), so it's safe for the web
+           * layer to reopen the microphone stream immediately after this call
+           * resolves.
+           */
+          @CapacitorPlugin(name = "AudioRouting")
+          public class AudioRoutingPlugin extends Plugin {
+
+              // Which device the web layer currently wants pinned as the mic
+              // input: BUILTIN_MIC, a Bluetooth type, or null (no lock, let
+              // Android/Chromium pick normally). Read by the watchdog below.
+              private volatile Integer lockedDeviceType = null;
+              // The watchdog itself: Android 12+ lets us listen for the active
+              // communication device changing AFTER we've set it. Chromium's own
+              // internal audio routing (inside getUserMedia's capture pipeline)
+              // can reassert a different device on its own the moment it opens
+              // a stream, independently of anything this plugin does
+              // beforehand -- a one-time pin at toggle time does not survive
+              // that. This listener re-applies whichever device is currently
+              // locked every time something knocks it off.
+              private AudioManager.OnCommunicationDeviceChangedListener watchdogListener;
+
+              // Detects whether a Bluetooth device is currently available for
+              // AUDIO OUTPUT (A2DP media, or SCO/BLE for headsets that only do
+              // calls) -- independent of AudioManager mode. Used by the web
+              // layer to decide, automatically, whether it's safe to request
+              // native echo cancellation (only safe when there's no Bluetooth
+              // route to protect) or whether output is currently going to the
+              // phone's own speaker (in which case echo cancellation is what
+              // stops the phone hearing itself and self-interrupting).
+              private AudioDeviceCallback bluetoothWatchCallback;
+              private final AtomicBoolean bluetoothAudioConnected = new AtomicBoolean(false);
+
+              private static boolean isBluetoothOutputType(int type) {
+                  return type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                          || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                          || (Build.VERSION.SDK_INT >= 31 && type == AudioDeviceInfo.TYPE_BLE_HEADSET);
+              }
+
+              private boolean scanBluetoothOutputs(AudioManager audioManager) {
+                  for (AudioDeviceInfo d : audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                      if (isBluetoothOutputType(d.getType())) return true;
+                  }
+                  return false;
+              }
+
+              @Override
+              public void load() {
+                  super.load();
+                  final AudioManager audioManager =
+                          (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                  if (audioManager == null) return;
+
+                  bluetoothAudioConnected.set(scanBluetoothOutputs(audioManager));
+
+                  bluetoothWatchCallback = new AudioDeviceCallback() {
+                      @Override
+                      public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                          checkAndNotify(audioManager);
+                      }
+
+                      @Override
+                      public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                          checkAndNotify(audioManager);
+                      }
+                  };
+                  audioManager.registerAudioDeviceCallback(bluetoothWatchCallback, new Handler(Looper.getMainLooper()));
+              }
+
+              private void checkAndNotify(AudioManager audioManager) {
+                  boolean nowConnected = scanBluetoothOutputs(audioManager);
+                  if (bluetoothAudioConnected.compareAndSet(!nowConnected, nowConnected)) {
+                      JSObject data = new JSObject();
+                      data.put("connected", nowConnected);
+                      notifyListeners("bluetoothAudioChanged", data);
+                  }
+              }
+
+              @PluginMethod
+              public void isBluetoothAudioConnected(final PluginCall call) {
+                  JSObject ret = new JSObject();
+                  ret.put("connected", bluetoothAudioConnected.get());
+                  call.resolve(ret);
+              }
+
+              @PluginMethod
+              public void setSpeakerphoneOn(final PluginCall call) {
+                  final boolean on = Boolean.TRUE.equals(call.getBoolean("on", true));
+                  final AudioManager audioManager =
+                          (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                  if (audioManager != null) {
+                      audioManager.setSpeakerphoneOn(on);
+                  }
+                  JSObject ret = new JSObject();
+                  ret.put("on", on);
+                  call.resolve(ret);
+              }
+
+              // mode is one of:
+              //  "phone"     -- force communication mode, pin the built-in mic.
+              //                 Output couples to the phone earpiece/speaker.
+              //  "bluetooth" -- force communication mode, pin the connected
+              //                 Bluetooth device. BOTH input and output go
+              //                 through the headset (this is what a real phone
+              //                 call over Bluetooth looks like).
+              //  "hybrid"    -- release any pin, back to MODE_NORMAL. Mic
+              //                 capture uses whatever getUserMedia constraints
+              //                 the web layer requests (normally the phone mic,
+              //                 no communication mode), while output plays as
+              //                 ordinary media and routes to Bluetooth
+              //                 automatically if connected. This is what lets
+              //                 phone-mic-in + Bluetooth-out coexist.
+              @PluginMethod
+              public void setAudioRoute(final PluginCall call) {
+                  final String mode = call.getString("mode", "hybrid");
+                  final AudioManager audioManager =
+                          (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+
+                  if (audioManager == null) {
+                      JSObject ret = new JSObject();
+                      ret.put("mode", mode);
+                      ret.put("method", "none");
+                      call.resolve(ret);
+                      return;
+                  }
+
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      setAudioRouteModern(call, audioManager, mode);
+                  } else {
+                      // No watchdog / no per-device pin API below API 31 --
+                      // "bluetooth" mode falls back to a plain legacy toggle
+                      // (best-effort SCO on/off); "phone" behaves the same as
+                      // before; "hybrid" is treated the same as "phone" was
+                      // previously not needed to be forced (no SCO, normal
+                      // mode) since nothing forced communication mode by
+                      // default anyway pre-API-31 in this app.
+                      setAudioRouteLegacy(call, audioManager, mode);
+                  }
+              }
+
+              private void setAudioRouteModern(final PluginCall call, final AudioManager audioManager, final String mode) {
+                  // IMPORTANT: on API 31+ we use ONLY the modern
+                  // setCommunicationDevice()/clearCommunicationDevice() pair.
+                  // Android explicitly warns against mixing this with the
+                  // legacy startBluetoothSco()/setBluetoothScoOn() calls --
+                  // doing so leaves the route in an undefined state where a
+                  // capture stream can stay technically "open" (mic privacy
+                  // indicator on) while carrying no real audio. So on this
+                  // path we never touch the legacy SCO APIs at all.
+                  boolean applied;
+
+                  if ("phone".equals(mode)) {
+                      audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      AudioDeviceInfo builtinMic = findCommunicationDevice(audioManager, AudioDeviceInfo.TYPE_BUILTIN_MIC);
+                      applied = builtinMic != null && audioManager.setCommunicationDevice(builtinMic);
+                      lockedDeviceType = applied ? AudioDeviceInfo.TYPE_BUILTIN_MIC : null;
+                      installWatchdog(audioManager);
+                  } else if ("bluetooth".equals(mode)) {
+                      audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      AudioDeviceInfo btDevice = findCommunicationDevice(audioManager, AudioDeviceInfo.TYPE_BLUETOOTH_SCO);
+                      if (btDevice == null && Build.VERSION.SDK_INT >= 31) {
+                          btDevice = findCommunicationDevice(audioManager, AudioDeviceInfo.TYPE_BLE_HEADSET);
+                      }
+                      applied = btDevice != null && audioManager.setCommunicationDevice(btDevice);
+                      lockedDeviceType = applied ? (btDevice != null ? btDevice.getType() : null) : null;
+                      installWatchdog(audioManager);
+                  } else {
+                      // hybrid: release any override, back to normal routing.
+                      audioManager.clearCommunicationDevice();
+                      audioManager.setMode(AudioManager.MODE_NORMAL);
+                      lockedDeviceType = null;
+                      removeWatchdog(audioManager);
+                      applied = true;
+                  }
+
+                  final boolean wasApplied = applied;
+                  // setCommunicationDevice/clearCommunicationDevice take effect
+                  // almost immediately, but give the audio HAL a brief moment to
+                  // settle before the web layer reopens the mic stream.
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      JSObject ret = new JSObject();
+                      ret.put("mode", mode);
+                      ret.put("method", "communicationDevice");
+                      ret.put("applied", wasApplied);
+                      call.resolve(ret);
+                  }, 250);
+              }
+
+              private AudioDeviceInfo findCommunicationDevice(AudioManager audioManager, int type) {
+                  for (AudioDeviceInfo d : audioManager.getAvailableCommunicationDevices()) {
+                      if (d.getType() == type) return d;
+                  }
+                  return null;
+              }
+
+              private void installWatchdog(final AudioManager audioManager) {
+                  if (watchdogListener != null) return; // already installed
+                  watchdogListener = new AudioManager.OnCommunicationDeviceChangedListener() {
+                      @Override
+                      public void onCommunicationDeviceChanged(AudioDeviceInfo device) {
+                          Integer target = lockedDeviceType;
+                          if (target == null) return;
+                          if (device != null && device.getType() == target) {
+                              return; // already correct, nothing to do
+                          }
+                          // Something switched the active input/output away
+                          // from the device we're locked to (a Bluetooth
+                          // device reconnecting/disconnecting, Chromium
+                          // reopening its capture stream, an OS route
+                          // decision, etc). Force it straight back.
+                          AudioDeviceInfo wanted = findCommunicationDevice(audioManager, target);
+                          if (wanted != null) {
+                              audioManager.setCommunicationDevice(wanted);
+                          }
+                      }
+                  };
+                  audioManager.addOnCommunicationDeviceChangedListener(getContext().getMainExecutor(), watchdogListener);
+              }
+
+              private void removeWatchdog(final AudioManager audioManager) {
+                  if (watchdogListener != null) {
+                      audioManager.removeOnCommunicationDeviceChangedListener(watchdogListener);
+                      watchdogListener = null;
+                  }
+              }
+
+              @Override
+              protected void handleOnDestroy() {
+                  final AudioManager audioManager =
+                          (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                  if (audioManager != null) {
+                      removeWatchdog(audioManager);
+                      if (bluetoothWatchCallback != null) {
+                          audioManager.unregisterAudioDeviceCallback(bluetoothWatchCallback);
+                          bluetoothWatchCallback = null;
+                      }
+                  }
+                  super.handleOnDestroy();
+              }
+
+              // Reports exactly what the OS thinks is available right now, so the
+              // web layer can show real device data instead of guessing. Critically
+              // this reveals whether a connected Bluetooth device even shows up as
+              // a communication (mic-capable / HFP) device at all -- many Bluetooth
+              // headphones only support media playback (A2DP), not hands-free
+              // calling (HFP), and CANNOT be used as a mic no matter what the app
+              // does. If no BLUETOOTH_SCO / BLE_HEADSET entry ever appears here,
+              // that's the answer: the connected device doesn't support mic input.
+              @PluginMethod
+              public void listCommunicationDevices(final PluginCall call) {
+                  final AudioManager audioManager =
+                          (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                  JSObject ret = new JSObject();
+                  if (audioManager == null || Build.VERSION.SDK_INT < 31) {
+                      ret.put("supported", false);
+                      call.resolve(ret);
+                      return;
+                  }
+                  ret.put("supported", true);
+                  com.getcapacitor.JSArray devices = new com.getcapacitor.JSArray();
+                  for (AudioDeviceInfo d : audioManager.getAvailableCommunicationDevices()) {
+                      JSObject dev = new JSObject();
+                      dev.put("type", d.getType());
+                      dev.put("typeName", deviceTypeName(d.getType()));
+                      dev.put("productName", d.getProductName() != null ? d.getProductName().toString() : "");
+                      devices.put(dev);
+                  }
+                  ret.put("devices", devices);
+                  AudioDeviceInfo current = audioManager.getCommunicationDevice();
+                  ret.put("currentDevice", current != null ? deviceTypeName(current.getType()) : "none");
+                  ret.put("watchdogActive", watchdogListener != null && lockedDeviceType != null);
+                  ret.put("lockedDeviceType", lockedDeviceType != null ? deviceTypeName(lockedDeviceType) : "none");
+                  call.resolve(ret);
+              }
+
+              private String deviceTypeName(int type) {
+                  switch (type) {
+                      case AudioDeviceInfo.TYPE_BUILTIN_MIC: return "BUILTIN_MIC";
+                      case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "BLUETOOTH_SCO";
+                      case AudioDeviceInfo.TYPE_BLE_HEADSET: return "BLE_HEADSET";
+                      case AudioDeviceInfo.TYPE_WIRED_HEADSET: return "WIRED_HEADSET";
+                      case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "WIRED_HEADPHONES";
+                      case AudioDeviceInfo.TYPE_USB_HEADSET: return "USB_HEADSET";
+                      case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE: return "BUILTIN_EARPIECE";
+                      case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "BUILTIN_SPEAKER";
+                      default: return "OTHER(" + type + ")";
+                  }
+              }
+
+              private void setAudioRouteLegacy(final PluginCall call, final AudioManager audioManager, final String mode) {
+                  // No per-device pin API below API 31 -- only SCO on/off is
+                  // available, so "bluetooth" mode is best-effort (it can't
+                  // distinguish multiple connected Bluetooth devices), and
+                  // "phone" vs "hybrid" both just mean "SCO off" here (the
+                  // difference between them is entirely in whether
+                  // MODE_IN_COMMUNICATION + native echo cancellation is used,
+                  // which "hybrid" skips).
+                  final boolean wantsSco = "bluetooth".equals(mode);
+                  final int targetState = wantsSco
+                          ? AudioManager.SCO_AUDIO_STATE_CONNECTED
+                          : AudioManager.SCO_AUDIO_STATE_DISCONNECTED;
+                  final AtomicBoolean resolved = new AtomicBoolean(false);
+                  final Handler handler = new Handler(Looper.getMainLooper());
+                  final BroadcastReceiver[] receiverHolder = new BroadcastReceiver[1];
+
+                  final Runnable finish = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!resolved.compareAndSet(false, true)) return;
+                          handler.removeCallbacksAndMessages(null);
+                          if (receiverHolder[0] != null) {
+                              try {
+                                  getContext().unregisterReceiver(receiverHolder[0]);
+                              } catch (Exception ignored) {}
+                          }
+                          JSObject ret = new JSObject();
+                          ret.put("mode", mode);
+                          ret.put("method", "sco");
+                          call.resolve(ret);
+                      }
+                  };
+
+                  BroadcastReceiver receiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          int state = intent.getIntExtra(
+                                  AudioManager.EXTRA_SCO_AUDIO_STATE,
+                                  AudioManager.SCO_AUDIO_STATE_ERROR);
+                          if (state == targetState) {
+                              finish.run();
+                          }
+                      }
+                  };
+                  receiverHolder[0] = receiver;
+                  getContext().registerReceiver(receiver, new IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED));
+
+                  if ("phone".equals(mode)) {
+                      audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      audioManager.stopBluetoothSco();
+                      audioManager.setBluetoothScoOn(false);
+                  } else if (wantsSco) {
+                      audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                      audioManager.setBluetoothScoOn(true);
+                      audioManager.startBluetoothSco();
+                  } else {
+                      // hybrid: release, back to normal mode so output can
+                      // route to Bluetooth as regular media again.
+                      audioManager.setBluetoothScoOn(false);
+                      audioManager.stopBluetoothSco();
+                      audioManager.setMode(AudioManager.MODE_NORMAL);
+                  }
+
+                  // Safety net: if no Bluetooth device is connected (or the OS
+                  // just doesn't report the change), don't hang forever.
+                  handler.postDelayed(finish, 900);
+              }
+          }
+          EOF
+          echo "Created $PKG_DIR/AudioRoutingPlugin.java"
+
+      - name: Wire MainActivity to start/stop the foreground service
+        run: |
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java")
+          echo "Patching: $MAIN_ACT"
+          python3 - "$MAIN_ACT" << 'EOF'
+          import sys, re
+          path = sys.argv[1]
+          with open(path) as f:
+              content = f.read()
+
+          if "RECORD_AUDIO" not in content:
+              content = content.replace(
+                  "import com.getcapacitor.BridgeActivity;",
+                  "import com.getcapacitor.BridgeActivity;\n"
+                  "import android.Manifest;\n"
+                  "import android.content.Intent;\n"
+                  "import android.content.pm.PackageManager;\n"
+                  "import androidx.core.app.ActivityCompat;\n"
+                  "import androidx.core.content.ContextCompat;\n"
+                  "import android.os.Build;\n"
+                  "import android.os.Bundle;"
+              )
+              # onCreate: request permissions + start the foreground service that
+              # holds the wake lock, so audio keeps running with the screen off.
+              content = re.sub(
+                  r"(public class MainActivity extends BridgeActivity \{)",
+                  r"\1\n"
+                  r"    private android.media.AudioManager audioManager;\n"
+                  r"    @Override\n"
+                  r"    public void onCreate(Bundle savedInstanceState) {\n"
+                  r"        registerPlugin(AudioRoutingPlugin.class);\n"
+                  r"        super.onCreate(savedInstanceState);\n"
+                  r"        String[] perms;\n"
+                  r"        if (Build.VERSION.SDK_INT >= 33) {\n"
+                  r"            perms = new String[]{Manifest.permission.RECORD_AUDIO,\n"
+                  r"                    Manifest.permission.POST_NOTIFICATIONS,\n"
+                  r"                    Manifest.permission.BLUETOOTH_CONNECT};\n"
+                  r"        } else {\n"
+                  r"            perms = new String[]{Manifest.permission.RECORD_AUDIO};\n"
+                  r"        }\n"
+                  r"        ActivityCompat.requestPermissions(this, perms, 1001);\n"
+                  r"        Intent serviceIntent = new Intent(this, VoiceForegroundService.class);\n"
+                  r"        if (Build.VERSION.SDK_INT >= 26) {\n"
+                  r"            startForegroundService(serviceIntent);\n"
+                  r"        } else {\n"
+                  r"            startService(serviceIntent);\n"
+                  r"        }\n"
+                  r"        audioManager = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);\n"
+                  r"        // Deliberately do NOT set MODE_IN_COMMUNICATION here (or anywhere\n"
+                  r"        // by default). That mode couples mic input and audio OUTPUT to a\n"
+                  r"        // single device pair, which breaks Bluetooth playback the moment\n"
+                  r"        // the phone mic is pinned as the input. Staying in the default\n"
+                  r"        // MODE_NORMAL lets input and output route independently: the\n"
+                  r"        // built-in mic is used for capture (see also the getUserMedia\n"
+                  r"        // constraints in audio-recorder.js, which avoid triggering a\n"
+                  r"        // voice-call-style audio source), while playback routes to a\n"
+                  r"        // connected Bluetooth device automatically, same as any media\n"
+                  r"        // app. AudioRoutingPlugin.usePhoneMic(true) remains available as\n"
+                  r"        // a manual override for edge-case devices where this natural\n"
+                  r"        // routing doesn't work, but it is no longer engaged by default.\n"
+                  r"    }\n\n"
+                  r"    @Override\n"
+                  r"    public void onDestroy() {\n"
+                  r"        if (audioManager != null) {\n"
+                  r"            if (Build.VERSION.SDK_INT >= 31) {\n"
+                  r"                audioManager.clearCommunicationDevice();\n"
+                  r"            } else {\n"
+                  r"                audioManager.stopBluetoothSco();\n"
+                  r"                audioManager.setBluetoothScoOn(false);\n"
+                  r"            }\n"
+                  r"        }\n"
+                  r"        stopService(new Intent(this, VoiceForegroundService.class));\n"
+                  r"        super.onDestroy();\n"
+                  r"    }",
+                  content
+              )
+              with open(path, "w") as f:
+                  f.write(content)
+          EOF
+          cat "$MAIN_ACT"
+
+      - name: Sync web assets into Android project
+        run: npx cap sync android
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build debug APK
+        run: |
+          cd android
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
